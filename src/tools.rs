@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+use std::str::FromStr;
+
+use anyhow::{Context, Result, bail};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6,7 +8,9 @@ use serde_json::{Value, json};
 use crate::{
     agent::{AgentContext, agent_loop},
     api::Message,
+    browser::{BrowserAction, BrowserInput},
     events::AgentEvent,
+    finish::FinishInput,
 };
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -62,6 +66,21 @@ pub enum ToolInput {
     Write(WriteInput),
     Bash(BashInput),
     Skill(SkillInput),
+    Finish(FinishInput),
+    Browser(BrowserInput),
+}
+
+/// What a tool hands back: text for the model, and for the browser's `look`, a screenshot it should see.
+#[derive(Debug)]
+pub struct ToolOutput {
+    pub text: String,
+    pub image: Option<String>,
+}
+
+impl ToolOutput {
+    fn text(text: String) -> ToolOutput {
+        ToolOutput { text, image: None }
+    }
 }
 
 trait Run {
@@ -69,16 +88,15 @@ trait Run {
 }
 
 impl Run for ReadInput {
-    async fn run(&self, _ctx: &AgentContext) -> Result<String> {
-        Ok(std::fs::read_to_string(&self.file_path)?)
+    async fn run(&self, ctx: &AgentContext) -> Result<String> {
+        let path = ctx.workspace.resolve(&self.file_path)?;
+        ctx.machine.read_file(&path).await
     }
 }
 impl Run for WriteInput {
-    async fn run(&self, _ctx: &AgentContext) -> Result<String> {
-        if let Some(parent) = std::path::Path::new(&self.file_path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.file_path, &self.content)?;
+    async fn run(&self, ctx: &AgentContext) -> Result<String> {
+        let path = ctx.workspace.resolve(&self.file_path)?;
+        ctx.machine.write_file(&path, &self.content).await?;
         Ok(format!(
             "Wrote {} bytes to {}",
             self.content.len(),
@@ -87,19 +105,8 @@ impl Run for WriteInput {
     }
 }
 impl Run for BashInput {
-    async fn run(&self, _ctx: &AgentContext) -> Result<String> {
-        let output = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&self.command)
-            // No keyboard input: a command that waits for it would otherwise hang the UI.
-            .stdin(std::process::Stdio::null())
-            .output()?;
-        let mut result = String::from_utf8_lossy(&output.stdout).into_owned();
-        result.push_str(&String::from_utf8_lossy(&output.stderr));
-        if !output.status.success() {
-            result.push_str(&format!("\n(exit code: {:?})", output.status.code()));
-        }
-        Ok(result)
+    async fn run(&self, ctx: &AgentContext) -> Result<String> {
+        Ok(ctx.machine.exec(&self.command).await?.to_tool_text())
     }
 }
 
@@ -117,19 +124,13 @@ impl Run for SkillInput {
             return Ok(rendered);
         }
 
-        let sub_ctx = AgentContext {
-            client: ctx.client.clone(),
-            model: ctx.model.clone(),
-            skills: Vec::new(),
-            tool_definitions: subagent_tool_definitions(),
-            depth: ctx.depth + 1,
-            reporter: ctx.reporter.clone(),
-        };
+        let sub_ctx = ctx.fork();
         ctx.reporter.report(AgentEvent::Forked { depth: ctx.depth });
-        let mut messages = vec![Message::User { content: rendered }];
-        let answer = Box::pin(agent_loop(&mut messages, &sub_ctx)).await?;
-
-        let answer = answer.unwrap_or_default();
+        let mut messages = vec![Message::User { content: rendered.into() }];
+        let answer = Box::pin(agent_loop(&mut messages, &sub_ctx))
+            .await?
+            .into_answer()
+            .unwrap_or_default();
 
         Ok(format!(
             "Skill {name} ran in a separate context and returned: {}",
@@ -137,6 +138,14 @@ impl Run for SkillInput {
         ))
     }
 }
+
+impl Run for FinishInput {
+    async fn run(&self, ctx: &AgentContext) -> Result<String> {
+        self.check(&ctx.workspace)?;
+        Ok("Results received. The task is complete.".to_string())
+    }
+}
+
 impl ToolInput {
     pub fn from_call(call: &FunctionCall) -> Result<ToolInput> {
         let arguments: Value = serde_json::from_str(&call.arguments)?;
@@ -144,17 +153,49 @@ impl ToolInput {
             json!({ "name": call.name, "arguments": arguments }),
         )?)
     }
-    pub async fn dispatch(&self, ctx: &AgentContext) -> Result<String> {
+    pub async fn dispatch(&self, ctx: &AgentContext) -> Result<ToolOutput> {
+        let tool = self.tool_name();
+        if !ctx.tools.contains(&tool) {
+            bail!(
+                "the {} tool is not allowed for this bot; use only the tools you were given",
+                tool.as_str()
+            );
+        }
         match self {
-            ToolInput::Read(args) => args.run(ctx).await,
-            ToolInput::Write(args) => args.run(ctx).await,
-            ToolInput::Bash(args) => args.run(ctx).await,
-            ToolInput::Skill(args) => args.run(ctx).await,
+            ToolInput::Read(args) => args.run(ctx).await.map(ToolOutput::text),
+            ToolInput::Write(args) => args.run(ctx).await.map(ToolOutput::text),
+            ToolInput::Bash(args) => args.run(ctx).await.map(ToolOutput::text),
+            ToolInput::Skill(args) => args.run(ctx).await.map(ToolOutput::text),
+            ToolInput::Finish(args) => args.run(ctx).await.map(ToolOutput::text),
+            ToolInput::Browser(args) => {
+                let result = args.run(&ctx.machine).await?;
+                ctx.reporter.report(AgentEvent::Screen {
+                    depth: ctx.depth,
+                    address: result.address,
+                    image: result.screenshot.clone(),
+                });
+                let is_look = args.action == BrowserAction::Look;
+                Ok(ToolOutput {
+                    text: result.text,
+                    image: is_look.then_some(result.screenshot),
+                })
+            }
+        }
+    }
+
+    pub fn tool_name(&self) -> ToolName {
+        match self {
+            ToolInput::Read(_) => ToolName::Read,
+            ToolInput::Write(_) => ToolName::Write,
+            ToolInput::Bash(_) => ToolName::Bash,
+            ToolInput::Skill(_) => ToolName::Skill,
+            ToolInput::Finish(_) => ToolName::Finish,
+            ToolInput::Browser(_) => ToolName::Browser,
         }
     }
 
     /// The main argument of the call, shown next to the tool name in the trace.
-    fn detail(&self) -> String {
+    pub fn detail(&self) -> String {
         match self {
             ToolInput::Read(args) => args.file_path.clone(),
             ToolInput::Write(args) => {
@@ -167,14 +208,16 @@ impl ToolInput {
                 }
                 _ => args.name.clone(),
             },
+            ToolInput::Finish(args) => format!("{} deliverable(s)", args.deliverables.len()),
+            ToolInput::Browser(args) => args.detail(),
         }
     }
 }
 
 impl ToolCall {
-    /// Runs the call and returns the text sent back to the model.
+    /// Runs the call and returns what goes back to the model.
     /// Reports when it starts and how it ended, so the user can follow along.
-    pub async fn execute(&self, ctx: &AgentContext) -> String {
+    pub async fn execute(&self, ctx: &AgentContext) -> ToolOutput {
         let tool = self.function.name.clone();
         let depth = ctx.depth;
 
@@ -202,7 +245,7 @@ impl ToolCall {
                 ctx.reporter.report(AgentEvent::ToolFinished {
                     depth,
                     tool,
-                    output: output.clone(),
+                    output: output.text.clone(),
                 });
                 output
             }
@@ -213,7 +256,7 @@ impl ToolCall {
                     tool,
                     error: error.clone(),
                 });
-                error
+                ToolOutput::text(error)
             }
         }
     }
@@ -231,42 +274,104 @@ pub fn tool_definition<T: JsonSchema>(name: &str) -> Value {
     })
 }
 
-pub fn tool_definitions() -> Value {
-    json!([
-        tool_definition::<ReadInput>("Read"),
-        tool_definition::<WriteInput>("Write"),
-        tool_definition::<BashInput>("Bash"),
-        tool_definition::<SkillInput>("Skill")
-    ])
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolName {
+    Read,
+    Write,
+    Bash,
+    Skill,
+    Finish,
+    Browser,
 }
 
-pub fn subagent_tool_definitions() -> Value {
-    json!([
-        tool_definition::<ReadInput>("Read"),
-        tool_definition::<WriteInput>("Write"),
-        tool_definition::<BashInput>("Bash"),
-    ])
+pub const CHAT_TOOLS: &[ToolName] = &[ToolName::Read, ToolName::Write, ToolName::Bash, ToolName::Skill];
+pub const SUBAGENT_TOOLS: &[ToolName] = &[ToolName::Read, ToolName::Write, ToolName::Bash];
+/// For a jelly working in its sandbox, where the browser service lives.
+pub const SANDBOX_TOOLS: &[ToolName] = &[ToolName::Read, ToolName::Write, ToolName::Bash, ToolName::Browser];
+
+impl ToolName {
+    pub const ALL: [ToolName; 6] = [
+        ToolName::Read,
+        ToolName::Write,
+        ToolName::Bash,
+        ToolName::Skill,
+        ToolName::Finish,
+        ToolName::Browser,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolName::Read => "Read",
+            ToolName::Write => "Write",
+            ToolName::Bash => "Bash",
+            ToolName::Skill => "Skill",
+            ToolName::Finish => "Finish",
+            ToolName::Browser => "Browser",
+        }
+    }
+
+    fn definition(self) -> Value {
+        let name = self.as_str();
+        match self {
+            ToolName::Read => tool_definition::<ReadInput>(name),
+            ToolName::Write => tool_definition::<WriteInput>(name),
+            ToolName::Bash => tool_definition::<BashInput>(name),
+            ToolName::Skill => tool_definition::<SkillInput>(name),
+            ToolName::Finish => tool_definition::<FinishInput>(name),
+            ToolName::Browser => tool_definition::<BrowserInput>(name),
+        }
+    }
+}
+
+impl FromStr for ToolName {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<ToolName> {
+        ToolName::ALL
+            .into_iter()
+            .find(|tool| tool.as_str() == name)
+            .with_context(|| {
+                format!(
+                    "unknown tool {name}; the tools are {}",
+                    ToolName::ALL.map(ToolName::as_str).join(", ")
+                )
+            })
+    }
+}
+
+pub fn definitions_for(tools: &[ToolName]) -> Value {
+    Value::Array(tools.iter().map(|tool| tool.definition()).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::events::Reporter;
+    use crate::machine::Machine;
     use crate::skills::Skill;
+    use crate::workspace::Workspace;
     use async_openai::{Client, config::OpenAIConfig};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
-    // Read, Write and Bash ignore the context; the client is never used to send anything.
-    fn ctx_with(skills: Vec<Skill>) -> AgentContext {
+    fn ctx_in(dir: &Path, skills: Vec<Skill>) -> AgentContext {
         AgentContext {
-            tool_definitions: tool_definitions(),
+            tools: ToolName::ALL.to_vec(),
             skills,
             client: Client::with_config(OpenAIConfig::new()),
             model: "test-model".to_string(),
             depth: 0,
             reporter: Reporter::Stderr,
+            workspace: Arc::new(Workspace::at(dir.to_path_buf())),
+            machine: Machine::Local {
+                workdir: dir.to_path_buf(),
+            },
         }
+    }
+
+    fn ctx_with(skills: Vec<Skill>) -> AgentContext {
+        ctx_in(&std::env::temp_dir(), skills)
     }
 
     fn ctx() -> AgentContext {
@@ -292,6 +397,7 @@ mod tests {
         .dispatch(&ctx())
         .await
         .unwrap()
+        .text
     }
 
     fn call(name: &str, arguments: &str) -> FunctionCall {
@@ -313,7 +419,8 @@ mod tests {
         })
         .dispatch(&ctx())
         .await
-        .unwrap();
+        .unwrap()
+        .text;
 
         assert_eq!(output, "print('hi')\n\n  indented\n");
     }
@@ -344,7 +451,8 @@ mod tests {
         })
         .dispatch(&ctx())
         .await
-        .unwrap();
+        .unwrap()
+        .text;
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi there");
         assert!(output.contains("8 bytes"));
@@ -361,7 +469,8 @@ mod tests {
         })
         .dispatch(&ctx())
         .await
-        .unwrap();
+        .unwrap()
+        .text;
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
     }
@@ -376,9 +485,136 @@ mod tests {
         })
         .dispatch(&ctx())
         .await
-        .unwrap();
+        .unwrap()
+        .text;
 
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "deep");
+    }
+
+    // ---------- Sandbox ----------
+
+    #[tokio::test]
+    #[ignore = "needs Docker and the shellmate-jelly image"]
+    async fn read_and_write_tools_work_inside_the_sandbox() {
+        let sandbox = crate::sandbox::Sandbox::start(crate::sandbox::IMAGE).await.unwrap();
+        let ctx = AgentContext {
+            workspace: Arc::new(Workspace::at(PathBuf::from("/workspace"))),
+            machine: sandbox.machine(),
+            ..ctx()
+        };
+        let write = ToolInput::Write(WriteInput {
+            file_path: "out/top-20.csv".to_string(),
+            content: "name,why\nAda,first programmer\n".to_string(),
+        });
+        let read = ToolInput::Read(ReadInput {
+            file_path: "/workspace/out/top-20.csv".to_string(),
+        });
+        let escape = ToolInput::Read(ReadInput {
+            file_path: "/etc/passwd".to_string(),
+        });
+
+        write.dispatch(&ctx).await.unwrap().text;
+        let seen_by_bash = ctx.machine.exec("cat out/top-20.csv").await.unwrap().stdout;
+        let read_back = read.dispatch(&ctx).await.unwrap().text;
+        let escaped = escape.dispatch(&ctx).await;
+        sandbox.remove().await.unwrap();
+
+        assert_eq!(seen_by_bash, "name,why\nAda,first programmer\n");
+        assert_eq!(read_back, seen_by_bash);
+        assert!(escaped.unwrap_err().to_string().contains("outside the workspace"));
+    }
+
+    // ---------- Workspace ----------
+
+    #[tokio::test]
+    async fn relative_paths_are_inside_the_workspace() {
+        let dir = temp_dir("relative");
+        let ctx = ctx_in(&dir, Vec::new());
+
+        ToolInput::Write(WriteInput {
+            file_path: "out/report.md".to_string(),
+            content: "# Report".to_string(),
+        })
+        .dispatch(&ctx)
+        .await
+        .unwrap()
+        .text;
+
+        assert_eq!(std::fs::read_to_string(dir.join("out/report.md")).unwrap(), "# Report");
+    }
+
+    #[tokio::test]
+    async fn read_outside_the_workspace_is_refused() {
+        let dir = temp_dir("read-escape");
+        std::fs::write(dir.join("secret.txt"), "top secret").unwrap();
+        let ctx = ctx_in(&dir.join("inner"), Vec::new());
+
+        let result = ToolInput::Read(ReadInput {
+            file_path: "../secret.txt".to_string(),
+        })
+        .dispatch(&ctx)
+        .await;
+
+        assert!(result.unwrap_err().to_string().contains("outside the workspace"));
+    }
+
+    #[tokio::test]
+    async fn write_outside_the_workspace_is_refused_and_writes_nothing() {
+        let dir = temp_dir("write-escape");
+        let ctx = ctx_in(&dir.join("inner"), Vec::new());
+
+        let result = ToolInput::Write(WriteInput {
+            file_path: "../escaped.txt".to_string(),
+            content: "should not exist".to_string(),
+        })
+        .dispatch(&ctx)
+        .await;
+
+        assert!(result.is_err());
+        assert!(!dir.join("escaped.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn bash_runs_in_the_workspace() {
+        let dir = temp_dir("bash-workdir");
+        std::fs::write(dir.join("marker.txt"), "here").unwrap();
+
+        let output = ToolInput::Bash(BashInput {
+            command: "cat marker.txt".to_string(),
+        })
+        .dispatch(&ctx_in(&dir, Vec::new()))
+        .await
+        .unwrap()
+        .text;
+
+        assert_eq!(output, "here");
+    }
+
+    #[tokio::test]
+    async fn forked_subagent_shares_the_workspace() {
+        let dir = temp_dir("fork");
+        let parent = ctx_in(&dir, Vec::new());
+        let subagent = parent.fork();
+
+        ToolInput::Write(WriteInput {
+            file_path: "notes.txt".to_string(),
+            content: "from the subagent".to_string(),
+        })
+        .dispatch(&subagent)
+        .await
+        .unwrap()
+        .text;
+
+        let seen_by_parent = ToolInput::Read(ReadInput {
+            file_path: "notes.txt".to_string(),
+        })
+        .dispatch(&parent)
+        .await
+        .unwrap()
+        .text;
+
+        assert_eq!(seen_by_parent, "from the subagent");
+        assert_eq!(subagent.depth, 1);
     }
 
     // ---------- Bash ----------
@@ -412,6 +648,65 @@ mod tests {
     }
 
     // ---------- parse ----------
+
+    #[test]
+    fn parse_finish_without_deliverables() {
+        let tool = ToolInput::from_call(&call("Finish", r#"{"summary": "All done"}"#));
+
+        assert!(matches!(tool, Ok(ToolInput::Finish(args)) if args.summary == "All done" && args.deliverables.is_empty()));
+    }
+
+    fn tool_names(definitions: Value) -> Vec<String> {
+        definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|definition| definition["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn definitions_list_exactly_the_given_tools_in_order() {
+        assert_eq!(tool_names(definitions_for(&[ToolName::Bash, ToolName::Finish])), ["Bash", "Finish"]);
+        assert!(!tool_names(definitions_for(CHAT_TOOLS)).contains(&"Finish".to_string()));
+    }
+
+    #[test]
+    fn tool_names_parse_from_text() {
+        assert_eq!("Bash".parse::<ToolName>().unwrap(), ToolName::Bash);
+        let error = "Teleport".parse::<ToolName>().unwrap_err().to_string();
+        assert!(error.contains("unknown tool Teleport"));
+        assert!(error.contains("Read, Write, Bash, Skill, Finish, Browser"));
+    }
+
+    #[tokio::test]
+    async fn tool_the_bot_was_not_given_is_refused() {
+        let dir = temp_dir("not-allowed");
+        std::fs::write(dir.join("marker.txt"), "untouched").unwrap();
+        let ctx = AgentContext {
+            tools: vec![ToolName::Read],
+            ..ctx_in(&dir, Vec::new())
+        };
+
+        let result = ToolInput::Bash(BashInput {
+            command: "rm marker.txt".to_string(),
+        })
+        .dispatch(&ctx)
+        .await;
+
+        assert!(result.unwrap_err().to_string().contains("Bash tool is not allowed"));
+        assert!(dir.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn forked_subagent_never_gains_tools() {
+        let parent = AgentContext {
+            tools: vec![ToolName::Read, ToolName::Skill],
+            ..ctx()
+        };
+        assert_eq!(parent.fork().tools, [ToolName::Read]);
+        assert_eq!(ctx().fork().tools, SUBAGENT_TOOLS);
+    }
 
     #[test]
     fn parse_read() {
@@ -466,7 +761,7 @@ mod tests {
             function: call("Delete", "{}"),
         };
 
-        assert!(tool_call.execute(&ctx()).await.starts_with("error"));
+        assert!(tool_call.execute(&ctx()).await.text.starts_with("error"));
     }
 
     // ---------- Skill ----------
@@ -558,7 +853,7 @@ mod tests {
             function: call("Skill", r#"{"name": "definitely-not-a-skill"}"#),
         };
 
-        assert!(tool_call.execute(&ctx()).await.starts_with("error"));
+        assert!(tool_call.execute(&ctx()).await.text.starts_with("error"));
     }
 
     // ---------- detail ----------
@@ -578,6 +873,6 @@ mod tests {
 
     #[test]
     fn tool_definitions_snapshot() {
-        insta::assert_json_snapshot!(tool_definitions());
+        insta::assert_json_snapshot!(definitions_for(CHAT_TOOLS));
     }
 }

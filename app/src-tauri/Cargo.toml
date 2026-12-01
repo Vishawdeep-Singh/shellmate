@@ -1,0 +1,21 @@
+[package]
+name = "shellmate-app"
+version = "0.1.0"
+description = "The shellmate desktop app"
+authors = ["Vishawdeep Singh"]
+edition = "2024"
+
+[lib]
+name = "shellmate_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+shellmate = { path = "../.." }

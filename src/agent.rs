@@ -1,35 +1,76 @@
 use anyhow::Result;
 use async_openai::{Client, config::OpenAIConfig};
-use serde_json::Value;
+use std::env;
+use std::sync::Arc;
 
 use crate::api::{self, Message};
 use std::path::Path;
 
 use crate::events::{AgentEvent, Reporter};
+use crate::machine::Machine;
 use crate::skills::Skill;
-use crate::tools;
+use crate::task::Artifact;
+use crate::tools::{self, CHAT_TOOLS, SUBAGENT_TOOLS, ToolCall, ToolInput, ToolName, ToolOutput};
+use crate::workspace::Workspace;
 
 #[derive(Clone)]
 pub struct AgentContext {
-    pub tool_definitions: Value,
+    pub tools: Vec<ToolName>,
     pub skills: Vec<Skill>,
     pub client: Client<OpenAIConfig>,
     /// The model every request goes to, like `anthropic/claude-haiku-4.5`.
     pub model: String,
     /// 0 for the main agent, 1 for a subagent started by a forked skill, and so on.
     pub depth: usize,
-    /// Where progress events go: stderr in `-p` mode, the full-screen UI otherwise.
+    /// Where progress events go: stderr in the CLI, a channel for a UI.
     pub reporter: Reporter,
+    pub workspace: Arc<Workspace>,
+    pub machine: Machine,
 }
 impl AgentContext {
-    pub fn new(client: &Client<OpenAIConfig>, model: String, reporter: Reporter) -> Self {
+    pub fn new(
+        client: &Client<OpenAIConfig>,
+        model: String,
+        reporter: Reporter,
+        workspace: Arc<Workspace>,
+        machine: Machine,
+    ) -> Self {
+        // Build list of skill paths: project-specific first, then global
+        let mut skill_paths: Vec<&Path> = vec![Path::new(".claude/skills")];
+        let home_skills_path;
+        
+        // Try to add global skills from ~/.agents/skills
+        if let Ok(home) = env::var("HOME") {
+            let path_str = format!("{}/.agents/skills", home);
+            if Path::new(&path_str).is_dir() {
+                home_skills_path = path_str;
+                skill_paths.push(Path::new(&home_skills_path));
+            }
+        }
+
         AgentContext {
-            tool_definitions: tools::tool_definitions(),
-            skills: Skill::scan_skills(Path::new(".claude/skills")),
+            tools: CHAT_TOOLS.to_vec(),
+            skills: Skill::scan_skills(&skill_paths),
             client: client.clone(),
             model,
             depth: 0,
             reporter,
+            workspace,
+            machine,
+        }
+    }
+
+    pub fn fork(&self) -> AgentContext {
+        AgentContext {
+            skills: Vec::new(),
+            tools: self
+                .tools
+                .iter()
+                .filter(|tool| SUBAGENT_TOOLS.contains(tool))
+                .copied()
+                .collect(),
+            depth: self.depth + 1,
+            ..self.clone()
         }
     }
 
@@ -53,7 +94,7 @@ impl AgentContext {
         messages.extend(
             expanded
                 .into_iter()
-                .map(|content| Message::User { content }),
+                .map(|content| Message::User { content: content.into() }),
         );
     }
 }
@@ -62,21 +103,44 @@ pub async fn run(
     client: &Client<OpenAIConfig>,
     model: String,
     prompt: String,
+    workspace: Arc<Workspace>,
+    machine: Machine,
 ) -> Result<Option<String>> {
-    let ctx = AgentContext::new(client, model, Reporter::Stderr);
+    let ctx = AgentContext::new(client, model, Reporter::Stderr, workspace, machine);
     let mut messages = ctx.initial_messages();
     ctx.push_prompt(&mut messages, prompt);
-    agent_loop(&mut messages, &ctx).await
+    Ok(agent_loop(&mut messages, &ctx).await?.into_answer())
 }
 
-pub async fn agent_loop(messages: &mut Vec<Message>, ctx: &AgentContext) -> Result<Option<String>> {
+pub enum LoopEnd {
+    Answer(Option<String>),
+    Finished {
+        summary: String,
+        artifacts: Vec<Artifact>,
+    },
+}
+
+impl LoopEnd {
+    pub fn into_answer(self) -> Option<String> {
+        match self {
+            LoopEnd::Answer(answer) => answer,
+            LoopEnd::Finished { summary, .. } => Some(summary),
+        }
+    }
+}
+
+pub async fn agent_loop(messages: &mut Vec<Message>, ctx: &AgentContext) -> Result<LoopEnd> {
+    let tool_definitions = tools::definitions_for(&ctx.tools);
     loop {
-        let reply = api::complete(&ctx.client, &ctx.model, messages, &ctx.tool_definitions).await?;
+        let reply = api::complete(&ctx.client, &ctx.model, messages, &tool_definitions, |text| {
+            ctx.reporter.report(AgentEvent::TextDelta { depth: ctx.depth, text });
+        })
+        .await?;
 
         if reply.tool_calls.is_empty() {
             let answer = reply.content.clone();
             messages.push(Message::Assistant(reply));
-            return Ok(answer);
+            return Ok(LoopEnd::Answer(answer));
         }
 
         // Text the model writes next to its tool calls, like "I'll check the file first".
@@ -91,14 +155,50 @@ pub async fn agent_loop(messages: &mut Vec<Message>, ctx: &AgentContext) -> Resu
             });
         }
 
-        let futures = reply
-            .tool_calls
-            .iter()
-            .map(|call| Message::tool_result(call, ctx));
-        let results: Vec<Message> = futures::future::join_all(futures).await;
+        let outputs = futures::future::join_all(reply.tool_calls.iter().map(|call| call.execute(ctx))).await;
+        let finished = accepted_finish(&reply.tool_calls, ctx);
+        let tool_call_ids: Vec<String> = reply.tool_calls.iter().map(|call| call.id.clone()).collect();
         messages.push(Message::Assistant(reply));
-        messages.extend(results);
+        add_tool_outputs(messages, tool_call_ids, outputs);
+        if let Some(finished) = finished {
+            return Ok(finished);
+        }
     }
+}
+
+/// Tool results must come right after the call that asked for them; screenshots follow as a user message,
+/// since tool results can only hold text.
+fn add_tool_outputs(messages: &mut Vec<Message>, tool_call_ids: Vec<String>, outputs: Vec<ToolOutput>) {
+    let mut screenshots = Vec::new();
+    for (tool_call_id, output) in tool_call_ids.into_iter().zip(outputs) {
+        if let Some(image) = output.image {
+            screenshots.push(image);
+        }
+        messages.push(Message::Tool {
+            tool_call_id,
+            content: output.text,
+        });
+    }
+    if let Some(newest) = screenshots.pop() {
+        api::forget_old_screenshots(messages);
+        messages.push(Message::screenshot("Here is the screenshot you took of the browser.".to_string(), newest));
+    }
+}
+
+fn accepted_finish(calls: &[ToolCall], ctx: &AgentContext) -> Option<LoopEnd> {
+    if !ctx.tools.contains(&ToolName::Finish) {
+        return None;
+    }
+    calls.iter().find_map(|call| match ToolInput::from_call(&call.function) {
+        Ok(ToolInput::Finish(finish)) => {
+            let artifacts = finish.check(&ctx.workspace).ok()?;
+            Some(LoopEnd::Finished {
+                summary: finish.summary,
+                artifacts,
+            })
+        }
+        _ => None,
+    })
 }
 
 fn build_skill_prompt(skills: &[Skill]) -> String {
