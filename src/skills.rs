@@ -5,6 +5,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 use regex::{Captures, Regex};
 
+use crate::frontmatter;
+
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$(?:ARGUMENTS\[(?P<index>\d+)\]|(?P<all>ARGUMENTS)|(?P<num>\d+))").unwrap()
 });
@@ -39,13 +41,7 @@ impl Skill {
     }
 
     fn skill_parser(skill: &str, path: PathBuf) -> Skill {
-        let parts: Vec<&str> = skill.splitn(3, "---").collect();
-        let frontmatter: HashMap<String, String> = parts[1]
-            .lines()
-            .filter_map(|line| line.split_once(":"))
-            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
-            .collect();
-        let body = parts[2].trim().to_string();
+        let (frontmatter, body) = frontmatter::parse(skill);
         Skill {
             frontmatter,
             body,
@@ -53,30 +49,42 @@ impl Skill {
         }
     }
 
-    pub fn scan_skills(path: &Path) -> Vec<Skill> {
+    pub fn scan_skills(paths: &[&Path]) -> Vec<Skill> {
         let mut skills: Vec<Skill> = Vec::new();
-        if !path.is_dir() {
-            return Vec::new();
-        }
 
-        let entries = fs::read_dir(path).unwrap();
-
-        for entry in entries {
-            let entry = entry.unwrap();
-            let path = entry.path();
-
+        for path in paths {
             if !path.is_dir() {
                 continue;
             }
 
-            let skill_file = path.join("SKILL.md");
+            let entries = match fs::read_dir(path) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
 
-            if !skill_file.exists() {
-                continue;
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                let path = entry.path();
+
+                if !path.is_dir() {
+                    continue;
+                }
+
+                let skill_file = path.join("SKILL.md");
+
+                if !skill_file.exists() {
+                    continue;
+                }
+
+                let content = match fs::read_to_string(&skill_file) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                skills.push(Skill::skill_parser(&content, path));
             }
-
-            let content = fs::read_to_string(&skill_file).unwrap();
-            skills.push(Skill::skill_parser(&content, path));
         }
         skills
     }
@@ -149,7 +157,7 @@ mod tests {
     fn scan_skills_missing_folder_returns_no_skills() {
         let missing = temp_dir("scan-missing").join("skills");
 
-        assert!(Skill::scan_skills(&missing).is_empty());
+        assert!(Skill::scan_skills(&[&missing]).is_empty());
     }
 
     #[test]
@@ -164,7 +172,7 @@ mod tests {
         fs::create_dir_all(dir.join("empty")).unwrap();
         fs::write(dir.join("notes.txt"), "not a skill").unwrap();
 
-        let skills = Skill::scan_skills(&dir);
+        let skills = Skill::scan_skills(&[&dir]);
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name(), Some("apple"));

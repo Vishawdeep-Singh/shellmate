@@ -7,7 +7,7 @@ use anyhow::Result;
 use async_openai::{Client, config::OpenAIConfig};
 use serde::Deserialize;
 
-pub const DEFAULT_MODEL: &str = "anthropic/claude-haiku-4.5";
+pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5.5";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelInfo {

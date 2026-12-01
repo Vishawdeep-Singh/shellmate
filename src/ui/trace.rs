@@ -10,8 +10,7 @@
 //!   ⎿ ✓ Skill  Skill loc ran in a separate context and returned: ...
 //! ```
 //!
-//! `pieces` decides *what* the line says once. `print` paints it for stderr,
-//! and the full-screen UI paints the same pieces with ratatui.
+//! `pieces` decides *what* the line says once. `print` paints it for stderr.
 
 use crossterm::style::{Color, Stylize};
 
@@ -50,7 +49,11 @@ impl Piece {
 
 /// Prints the event as one coloured line on stderr.
 pub fn print(event: &AgentEvent) {
-    let line: String = pieces(event).iter().map(paint_piece).collect();
+    let pieces = pieces(event);
+    if pieces.is_empty() {
+        return;
+    }
+    let line: String = pieces.iter().map(paint_piece).collect();
     eprintln!("{line}");
 }
 
@@ -75,6 +78,7 @@ pub fn pieces(event: &AgentEvent) -> Vec<Piece> {
                 YELLOW,
             )]
         }
+        AgentEvent::TextDelta { .. } | AgentEvent::Screen { .. } => Vec::new(),
         AgentEvent::ModelNote { depth, text } => vec![
             indent(*depth),
             Piece::new("✦ ", YELLOW),

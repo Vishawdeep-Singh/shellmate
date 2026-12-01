@@ -1,5 +1,4 @@
-//! The colour palette. Change a colour here and it changes everywhere,
-//! in `-p` mode and in the full-screen UI.
+//! The terminal colour palette. Change a colour here and it changes everywhere in the CLI.
 //!
 //! The colours are bright on purpose, so they read well on a dark terminal background.
 
